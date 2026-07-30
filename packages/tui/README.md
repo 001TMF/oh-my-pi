@@ -423,15 +423,25 @@ interface ImageOptions {
 	maxWidthCells?: number;
 	maxHeightCells?: number;
 	filename?: string;
+	budget?: ImageBudget;
+	imageKey?: string; // stable logical key across component re-creations
 }
 
 const image = new Image(
 	base64Data, // base64-encoded image data
 	"image/png", // MIME type
 	theme, // ImageTheme
-	options, // optional ImageOptions
+	{
+		...options,
+		budget: tui.imageBudget,
+		imageKey: "live-preview",
+	}, // use a stable logical key when refreshing Kitty images
 );
 tui.addChild(image);
+
+// Refresh a mounted image in place. Supply dimensions when they are already known.
+image.setData(nextBase64Data, "image/png", { widthPx: 1920, heightPx: 1080 });
+tui.requestRender();
 ```
 
 Supported formats: PNG, JPEG, GIF, WebP. Dimensions are parsed from the image headers automatically.

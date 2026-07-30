@@ -5,6 +5,7 @@
 ### Added
 
 - Added response-level OSC 11 appearance subscriptions to help terminal consumers distinguish confirmed unchanged background classifications from missing replies.
+- Added live pixel refreshes for mounted image components without leaking stale Kitty graphics generations.
 
 ### Fixed
 

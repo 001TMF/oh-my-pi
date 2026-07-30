@@ -27,6 +27,8 @@ const terminal = TERMINAL as unknown as MutableTerminalInfo;
 
 const BASE64_ONE_PIXEL_PNG =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+const BASE64_UPDATED_ONE_PIXEL_PNG =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 const ORIGINAL_TMUX = Bun.env.TMUX;
 
@@ -545,6 +547,57 @@ describe("Image budget + Unicode placeholders", () => {
 		expect(lines[0]).toContain(encodeKittyVirtualPlacement({ imageId: id, placementId: id, columns: 4, rows: 4 }));
 		expect([...budget.takeTransmits()]).toEqual([]);
 	});
+
+	it("refreshes one mounted image with a new generation without disturbing its sibling", () => {
+		const budget = new ImageBudget(3, () => {});
+		const other = new Image(
+			"AA==",
+			"image/png",
+			{ fallbackColor: t => t },
+			{ maxWidthCells: 4, maxHeightCells: 4, budget, imageKey: "other" },
+			{ widthPx: 40, heightPx: 40 },
+		);
+		const live = new Image(
+			BASE64_ONE_PIXEL_PNG,
+			"image/png",
+			{ fallbackColor: t => t },
+			{ maxWidthCells: 4, maxHeightCells: 4, budget, imageKey: "live" },
+			{ widthPx: 40, heightPx: 40 },
+		);
+		const otherId = budget.acquireId("other");
+		const oldLiveId = budget.acquireId("live");
+
+		budget.beginPass();
+		other.render(20);
+		const oldLines = live.render(20);
+		budget.endPass();
+
+		live.setData(BASE64_UPDATED_ONE_PIXEL_PNG, "image/png", { widthPx: 40, heightPx: 40 });
+		const newLiveId = budget.acquireId("live");
+		expect(newLiveId).not.toBe(oldLiveId);
+		expect(budget.acquireId("other")).toBe(otherId);
+
+		budget.beginPass();
+		const otherLines = other.render(20);
+		const updatedLines = live.render(20);
+		budget.endPass();
+
+		expect(updatedLines).toHaveLength(oldLines.length);
+		expect(updatedLines.every(line => line.includes(KITTY_PLACEHOLDER))).toBe(true);
+		expect(updatedLines[0]).toContain(`i=${newLiveId}`);
+		expect(updatedLines.join("")).not.toContain(`i=${oldLiveId}`);
+		expect(updatedLines).not.toEqual(oldLines);
+		expect(otherLines[0]).toContain(`i=${otherId}`);
+		expect([...budget.takePurgeIds()]).toEqual([oldLiveId]);
+
+		const transmits = [...budget.takeTransmits()];
+		expect(transmits).toHaveLength(2);
+		expect(transmits.some(sequence => sequence.includes(`i=${otherId}`))).toBe(true);
+		expect(transmits.some(sequence => sequence.includes(`i=${newLiveId}`))).toBe(true);
+		expect(transmits.some(sequence => sequence.includes(`i=${oldLiveId}`))).toBe(false);
+		expect(transmits.some(sequence => sequence.includes(BASE64_UPDATED_ONE_PIXEL_PNG))).toBe(true);
+		expect(transmits.some(sequence => sequence.includes(BASE64_ONE_PIXEL_PNG))).toBe(false);
+	});
 });
 
 describe("TUI inline-image budget", () => {
@@ -749,6 +802,242 @@ describe("TUI inline-image budget", () => {
 		}
 	});
 
+	it("refreshes a mounted Unicode-placeholder image without a destructive redraw", async () => {
+		const originalGraphics = { ...getKittyGraphics() };
+		const term = new VirtualTerminal(40, 12);
+		const writes: string[] = [];
+		const realWrite = term.write.bind(term);
+		vi.spyOn(term, "write").mockImplementation((data: string) => {
+			writes.push(data);
+			realWrite(data);
+		});
+
+		setKittyGraphics({ unicodePlaceholders: true });
+		const tui = new TUI(term);
+		const image = new Image(
+			BASE64_ONE_PIXEL_PNG,
+			"image/png",
+			{ fallbackColor: t => t },
+			{ maxWidthCells: 4, maxHeightCells: 4, budget: tui.imageBudget, imageKey: "live-refresh" },
+			{ widthPx: 40, heightPx: 40 },
+		);
+		const oldId = tui.imageBudget.acquireId("live-refresh");
+		tui.addChild(image);
+
+		try {
+			tui.start();
+			await settle(term);
+
+			const oldPlacement = encodeKittyVirtualPlacement({
+				imageId: oldId,
+				placementId: oldId,
+				columns: 4,
+				rows: 4,
+			});
+			expect(writes.join("")).toContain(oldPlacement);
+			writes.length = 0;
+
+			image.setData(BASE64_UPDATED_ONE_PIXEL_PNG, "image/png", { widthPx: 40, heightPx: 40 });
+			const newId = tui.imageBudget.acquireId("live-refresh");
+			tui.requestRender();
+			await settle(term);
+
+			const output = writes.join("");
+			const newPlacement = encodeKittyVirtualPlacement({
+				imageId: newId,
+				placementId: newId,
+				columns: 4,
+				rows: 4,
+			});
+			expect(newId).not.toBe(oldId);
+			expect(output).toContain(encodeKittyDeleteImage(oldId));
+			expect(output).toContain(`\x1b_Ga=t,f=100,q=2,i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}\x1b\\`);
+			expect(output).toContain(newPlacement);
+			expect(output).not.toContain(oldPlacement);
+			expect(output).not.toContain("\x1b[2J");
+			expect(output).not.toContain("\x1b[3J");
+			expect(term.getViewport().join("\n")).toContain(KITTY_PLACEHOLDER);
+		} finally {
+			tui.stop();
+			setKittyGraphics(originalGraphics);
+		}
+	});
+
+	it("flushes a refreshed image generation during the resize viewport fast path", async () => {
+		const originalGraphics = { ...getKittyGraphics() };
+		const term = new VirtualTerminal(40, 12);
+		const writes: string[] = [];
+		const realWrite = term.write.bind(term);
+		vi.spyOn(term, "write").mockImplementation((data: string) => {
+			writes.push(data);
+			realWrite(data);
+		});
+
+		setKittyGraphics({ unicodePlaceholders: false });
+		const tui = new TUI(term);
+		const image = new Image(
+			BASE64_ONE_PIXEL_PNG,
+			"image/png",
+			{ fallbackColor: text => text },
+			{ maxWidthCells: 4, maxHeightCells: 4, budget: tui.imageBudget, imageKey: "resize-refresh" },
+			{ widthPx: 40, heightPx: 40 },
+		);
+		const oldId = tui.imageBudget.acquireId("resize-refresh");
+		tui.addChild(image);
+
+		try {
+			tui.start();
+			await settle(term);
+			writes.length = 0;
+
+			image.setData(BASE64_UPDATED_ONE_PIXEL_PNG, "image/png", { widthPx: 40, heightPx: 40 });
+			const newId = tui.imageBudget.acquireId("resize-refresh");
+			term.resize(44, 12);
+			await term.flush();
+
+			const output = writes.join("");
+			const altEnter = output.indexOf("\x1b[?1049h");
+			const alternateTransmit = output.indexOf(
+				`\x1b_Ga=t,f=100,q=2,i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}\x1b\\`,
+			);
+			expect(tui.resizeViewportActive).toBe(true);
+			expect(newId).not.toBe(oldId);
+			expect(output).toContain(`\x1b_Ga=t,f=100,q=2,i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}\x1b\\`);
+			expect(output).toContain(encodeKittyPlacement({ imageId: newId, placementId: newId, columns: 4, rows: 4 }));
+			expect(altEnter).toBeGreaterThanOrEqual(0);
+			expect(alternateTransmit).toBeGreaterThan(altEnter);
+
+			writes.length = 0;
+			await settle(term);
+			const settledOutput = writes.join("");
+			const altExit = settledOutput.indexOf("\x1b[?1049l");
+			const mainTransmit = settledOutput.indexOf(
+				`\x1b_Ga=t,f=100,q=2,i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}\x1b\\`,
+			);
+			expect(tui.resizeViewportActive).toBe(false);
+			expect(altExit).toBeGreaterThanOrEqual(0);
+			expect(mainTransmit).toBeGreaterThan(altExit);
+			expect(settledOutput).toContain(encodeKittyDeleteImage(oldId));
+		} finally {
+			tui.stop();
+			setKittyGraphics(originalGraphics);
+		}
+	});
+
+	it("purges replaced image generations while a fullscreen overlay is active", async () => {
+		const originalGraphics = { ...getKittyGraphics() };
+		const term = new VirtualTerminal(40, 12);
+		const writes: string[] = [];
+		const realWrite = term.write.bind(term);
+		vi.spyOn(term, "write").mockImplementation((data: string) => {
+			writes.push(data);
+			realWrite(data);
+		});
+
+		setKittyGraphics({ unicodePlaceholders: false });
+		const tui = new TUI(term);
+		const image = new Image(
+			BASE64_ONE_PIXEL_PNG,
+			"image/png",
+			{ fallbackColor: text => text },
+			{ maxWidthCells: 4, maxHeightCells: 4, budget: tui.imageBudget, imageKey: "overlay-refresh" },
+			{ widthPx: 40, heightPx: 40 },
+		);
+		const oldId = tui.imageBudget.acquireId("overlay-refresh");
+		const overlay = tui.showOverlay(image, { width: "100%", maxHeight: "100%", fullscreen: true });
+
+		try {
+			tui.start();
+			await settle(term);
+			writes.length = 0;
+
+			image.setData(BASE64_UPDATED_ONE_PIXEL_PNG, "image/png", { widthPx: 40, heightPx: 40 });
+			const newId = tui.imageBudget.acquireId("overlay-refresh");
+			tui.requestRender();
+			await settle(term);
+
+			const output = writes.join("");
+			expect(newId).not.toBe(oldId);
+			expect(output).toContain(encodeKittyDeleteImage(oldId));
+			expect(output).toContain(`\x1b_Ga=t,f=100,q=2,i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}\x1b\\`);
+			expect(output).toContain(encodeKittyPlacement({ imageId: newId, placementId: newId, columns: 4, rows: 4 }));
+
+			overlay.setHidden(true);
+			await settle(term);
+			writes.length = 0;
+			overlay.setHidden(false);
+			await settle(term);
+
+			const reopened = writes.join("");
+			const altEnter = reopened.indexOf("\x1b[?1049h");
+			const retransmit = reopened.indexOf(`\x1b_Ga=t,f=100,q=2,i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}\x1b\\`);
+			expect(altEnter).toBeGreaterThanOrEqual(0);
+			expect(retransmit).toBeGreaterThan(altEnter);
+		} finally {
+			overlay.hide();
+			tui.stop();
+			setKittyGraphics(originalGraphics);
+		}
+	});
+
+	it("keeps hidden main-buffer refreshes queued until a fullscreen overlay closes", async () => {
+		const originalGraphics = { ...getKittyGraphics() };
+		const term = new VirtualTerminal(40, 12);
+		const writes: string[] = [];
+		const realWrite = term.write.bind(term);
+		vi.spyOn(term, "write").mockImplementation((data: string) => {
+			writes.push(data);
+			realWrite(data);
+		});
+
+		setKittyGraphics({ unicodePlaceholders: false });
+		const tui = new TUI(term);
+		const image = new Image(
+			BASE64_ONE_PIXEL_PNG,
+			"image/png",
+			{ fallbackColor: text => text },
+			{ maxWidthCells: 4, maxHeightCells: 4, budget: tui.imageBudget, imageKey: "main-refresh" },
+			{ widthPx: 40, heightPx: 40 },
+		);
+		const oldId = tui.imageBudget.acquireId("main-refresh");
+		tui.addChild(image);
+
+		try {
+			tui.start();
+			await settle(term);
+			const overlay = tui.showOverlay(new Text("fullscreen", 0, 0), {
+				width: "100%",
+				maxHeight: "100%",
+				fullscreen: true,
+			});
+			await settle(term);
+			writes.length = 0;
+
+			image.setData(BASE64_UPDATED_ONE_PIXEL_PNG, "image/png", { widthPx: 40, heightPx: 40 });
+			const newId = tui.imageBudget.acquireId("main-refresh");
+			tui.requestRender();
+			await settle(term);
+
+			const whileHidden = writes.join("");
+			expect(whileHidden).not.toContain(encodeKittyDeleteImage(oldId));
+			expect(whileHidden).not.toContain(`i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}`);
+
+			writes.length = 0;
+			overlay.hide();
+			await settle(term);
+			const restored = writes.join("");
+			const altExit = restored.indexOf("\x1b[?1049l");
+			const purge = restored.indexOf(encodeKittyDeleteImage(oldId));
+			const transmit = restored.indexOf(`\x1b_Ga=t,f=100,q=2,i=${newId};${BASE64_UPDATED_ONE_PIXEL_PNG}\x1b\\`);
+			expect(altExit).toBeGreaterThanOrEqual(0);
+			expect(purge).toBeGreaterThan(altExit);
+			expect(transmit).toBeGreaterThan(altExit);
+		} finally {
+			tui.stop();
+			setKittyGraphics(originalGraphics);
+		}
+	});
+
 	it("transmits image data only once; a later full redraw re-emits just the placement", async () => {
 		const term = new VirtualTerminal(40, 12);
 		const writes: string[] = [];
@@ -940,6 +1229,36 @@ describe("ImageBudget transmit tracking", () => {
 		expect([...budget.takeTransmits()]).toEqual([]);
 		expect(budget.shouldTransmit(1)).toBe(true);
 		expect([...budget.takeAllTransmittedIds()]).toEqual([]);
+	});
+
+	it("rebinds a stable key and drops only the replaced generation's pending transmit", () => {
+		const budget = new ImageBudget(3, () => {});
+		const oldId = budget.acquireId("live");
+		const siblingId = budget.acquireId("sibling");
+		budget.enqueueTransmit(oldId, "OLD");
+		budget.enqueueTransmit(siblingId, "SIBLING");
+
+		const newId = budget.replaceId(oldId, "live");
+
+		expect(newId).not.toBe(oldId);
+		expect(budget.acquireId("live")).toBe(newId);
+		expect(budget.acquireId("sibling")).toBe(siblingId);
+		expect(budget.shouldTransmit(oldId)).toBe(true);
+		expect(budget.shouldTransmit(newId)).toBe(true);
+		expect(budget.shouldTransmit(siblingId)).toBe(false);
+		expect([...budget.takeTransmits()]).toEqual(["SIBLING"]);
+		expect([...budget.takeAllTransmittedIds()]).toEqual([siblingId, oldId]);
+		expect([...budget.takePurgeIds()]).toEqual([]);
+	});
+
+	it("skips occupied ids when the 24-bit Kitty id space wraps", () => {
+		const maxImageId = 0xffffff;
+		const budget = new ImageBudget(3, () => {}, maxImageId);
+		budget.enqueueTransmit(maxImageId, "MAX");
+		budget.enqueueTransmit(1, "ONE");
+
+		expect(budget.acquireId("wrapped")).toBe(2);
+		expect([...budget.takeTransmits()]).toEqual(["MAX", "ONE"]);
 	});
 
 	it("re-transmits an image after a purge frees its data", () => {

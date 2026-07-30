@@ -2832,6 +2832,7 @@ export class TUI extends Container {
 			// fullscreen overlays (Ghostty/kitty/iTerm2).
 			const mouseEnter = wantMouseTracking ? MOUSE_TRACKING_ON : "";
 			this.terminal.write(`\x1b[?1049h${this.#keyboardEnhancementEnter()}${mouseEnter}`);
+			this.#imageBudget.resetAlternateBuffer();
 			setAltScreenActive(true);
 			this.terminal.hideCursor();
 			this.#forgetHardwareCursorState();
@@ -2876,6 +2877,7 @@ export class TUI extends Container {
 		}
 		if (this.#altActive) {
 			this.#componentRenderTargets.clear();
+			this.#imageBudget.beginPass(true, "alternate");
 			this.#renderAltFrame(width, height);
 			return;
 		}
@@ -3797,6 +3799,10 @@ export class TUI extends Container {
 	 */
 	#renderResizeViewport(width: number, height: number): void {
 		if (width <= 0 || height <= 0) return;
+		const widthChanged = this.#previousWidth > 0 && this.#previousWidth !== width;
+		const enteringAlternate = widthChanged && !this.#resizeAltActive;
+		if (enteringAlternate) this.#imageBudget.resetAlternateBuffer();
+		const imageBuffer = this.#resizeAltActive || enteringAlternate ? "alternate" : "main";
 		// Tail renders call block.render(), which observes inline images on the
 		// budget. This is a STABLE (partial) pass: the tail walk is bottom-up and
 		// sees only the visible subset, so display-order-by-call-order is wrong
@@ -3806,7 +3812,7 @@ export class TUI extends Container {
 		// not accumulate; never endPass() here — that mutates the demotion ledger
 		// off a partial walk. The settle paint's own beginPass()/endPass() is the
 		// authoritative accounting, and its beginPass() wipes these frames.
-		this.#imageBudget.beginPass(true);
+		this.#imageBudget.beginPass(true, imageBuffer);
 		const { window, contentRows } = this.#composeResizeViewport(width, height);
 		this.#emitResizeViewport(window, height, contentRows, width);
 		this.#resizeViewportPaintCount += 1;
@@ -3916,7 +3922,19 @@ export class TUI extends Container {
 	#emitResizeViewport(window: readonly string[], height: number, contentRows: number, width: number): void {
 		const widthChanged = this.#previousWidth > 0 && this.#previousWidth !== width;
 		const altEnter = widthChanged ? this.#enterResizeAltSequence() : "";
-		let buffer = `${this.#paintBeginSequence + altEnter}\x1b[H`;
+		const imageBuffer = this.#resizeAltActive ? "alternate" : "main";
+		let imageStoreUpdates = "";
+		if (TERMINAL.imageProtocol === ImageProtocol.Kitty) {
+			for (const id of this.#imageBudget.takePurgeIds(imageBuffer)) {
+				imageStoreUpdates += encodeKittyDeleteImage(id);
+			}
+		} else {
+			this.#imageBudget.takePurgeIds(imageBuffer);
+		}
+		for (const sequence of this.#imageBudget.takeTransmits(imageBuffer)) {
+			imageStoreUpdates += sequence;
+		}
+		let buffer = `${this.#paintBeginSequence + altEnter + imageStoreUpdates}\x1b[H`;
 		for (let r = 0; r < height; r++) {
 			if (r > 0) buffer += "\r\n";
 			buffer += this.#lineRewriteSequence(window[r] ?? "", width);
@@ -3954,13 +3972,21 @@ export class TUI extends Container {
 	#emitAltFrame(lines: string[], width: number, height: number): void {
 		const fitted: string[] = new Array(height);
 		for (let r = 0; r < height; r++) fitted[r] = lines[r] ?? "";
-		// Flush queued image-data transmits (`a=t`, no visible output) before the
-		// paint so id-keyed placements and placeholder cells composed into this
-		// frame resolve against loaded data. The normal-screen path flushes these
-		// ahead of its paint; without this, an image first shown inside a
-		// fullscreen overlay (e.g. the settings shape preview) would render as
-		// blank placeholder cells until the overlay closed.
-		const imageTransmits = this.#imageBudget.takeTransmits();
+		// Flush graphics-store changes before the paint so refreshed placements
+		// resolve against their new data and the replaced generation is freed.
+		// The normal-screen and resize paths drain the same queues; fullscreen
+		// overlays must not retain stale generations merely because they bypass
+		// the normal frame planner.
+		if (TERMINAL.imageProtocol === ImageProtocol.Kitty) {
+			let purgeBuffer = "";
+			for (const id of this.#imageBudget.takePurgeIds("alternate")) {
+				purgeBuffer += encodeKittyDeleteImage(id);
+			}
+			if (purgeBuffer.length > 0) this.terminal.write(purgeBuffer);
+		} else {
+			this.#imageBudget.takePurgeIds("alternate");
+		}
+		const imageTransmits = this.#imageBudget.takeTransmits("alternate");
 		if (imageTransmits.length > 0) {
 			let transmitBuffer = "";
 			for (const seq of imageTransmits) transmitBuffer += seq;

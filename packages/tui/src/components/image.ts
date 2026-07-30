@@ -31,6 +31,12 @@ const EMPTY_IDS: readonly number[] = [];
 const EMPTY_TRANSMITS: readonly string[] = [];
 const SAVE_CURSOR = "\x1b7";
 const RESTORE_CURSOR = "\x1b8";
+const MAX_KITTY_IMAGE_ID = 0xffffff;
+type ImageBuffer = "main" | "alternate";
+interface PendingTransmit {
+	imageId: number;
+	sequence: string;
+}
 // Direct placements reserve height with leading zero-width rows. Keep them
 // non-plain so transcript blank-edge trimming does not collapse image-only blocks.
 const RESERVED_IMAGE_ROW = "\x1b[0m";
@@ -63,7 +69,7 @@ function nextImageIdSeed(): number {
 export class ImageBudget {
 	#cap: number;
 	#requestRender: () => void;
-	#nextId = nextImageIdSeed();
+	#nextId: number;
 	#keyToId = new Map<string, number>();
 	#idToKey = new Map<number, string>();
 	/** Display-order image ids observed during the in-flight pass. */
@@ -81,11 +87,21 @@ export class ImageBudget {
 	 */
 	#applyingReset = false;
 	#lastTotal = 0;
-	#purgeIds: number[] = [];
-	/** Image ids whose data is believed to be loaded in the terminal's store. */
-	#transmitted = new Set<number>();
-	/** Transmit sequences (full base64) to write once, before this frame's placements. */
-	#pendingTransmits: string[] = [];
+	#activeBuffer: ImageBuffer = "main";
+	#bufferEpoch: Record<ImageBuffer, number> = { main: 0, alternate: 0 };
+	#purgeIds: Record<ImageBuffer, number[]> = { main: [], alternate: [] };
+	/** Image ids whose data is believed to be loaded in each terminal buffer's store. */
+	#transmitted: Record<ImageBuffer, Set<number>> = {
+		main: new Set<number>(),
+		alternate: new Set<number>(),
+	};
+	/** Full-base64 transmit sequences queued for each terminal buffer. */
+	#pendingTransmits: Record<ImageBuffer, PendingTransmit[]> = {
+		main: [],
+		alternate: [],
+	};
+	/** Every id handed to an Image, including unkeyed ids not yet rendered. */
+	#allocatedIds = new Set<number>();
 	// True while the in-flight pass is a partial/throwaway pass (the
 	// non-multiplexer resize viewport fast path) that walks only the visible
 	// tail, bottom-up. Such a pass cannot derive display order from observe()
@@ -97,9 +113,14 @@ export class ImageBudget {
 	// full, correctly-ordered walk.
 	#suppressedIds = new Set<number>();
 
-	constructor(cap: number = DEFAULT_MAX_INLINE_IMAGES, requestRender: () => void = () => {}) {
+	constructor(
+		cap: number = DEFAULT_MAX_INLINE_IMAGES,
+		requestRender: () => void = () => {},
+		imageIdSeed: number = nextImageIdSeed(),
+	) {
 		this.#cap = normalizeCap(cap);
 		this.#requestRender = requestRender;
+		this.#nextId = normalizeImageId(imageIdSeed);
 	}
 
 	get cap(): number {
@@ -122,23 +143,52 @@ export class ImageBudget {
 	}
 
 	/**
-	 * Stable graphics id for a logical image. A non-empty `key` maps to the same
-	 * id across re-creations (so repaints replace the placement); a missing key
-	 * gets a fresh id every call.
+	 * Graphics id for a logical image generation. A non-empty `key` maps to the
+	 * same id across component re-creations until {@link replaceId} advances the
+	 * pixels to a new generation; a missing key gets a fresh id every call.
 	 */
 	acquireId(key?: string): number {
 		if (key) {
 			const existing = this.#keyToId.get(key);
 			if (existing !== undefined) return existing;
-			const id = this.#nextId;
-			this.#nextId = (this.#nextId + 1) & 0xffffff || 1;
+			const id = this.#allocateId();
+			this.#allocatedIds.add(id);
 			this.#keyToId.set(key, id);
 			this.#idToKey.set(id, key);
 			return id;
 		}
-		const id = this.#nextId;
-		this.#nextId = (this.#nextId + 1) & 0xffffff || 1;
+		const id = this.#allocateId();
+		this.#allocatedIds.add(id);
 		return id;
+	}
+
+	/**
+	 * Replace one logical image generation with a fresh graphics id.
+	 *
+	 * The old id is purged, any not-yet-flushed transmit for it is discarded, and
+	 * its stable key is rebound to the new id. Rotating the id also changes Kitty
+	 * Unicode-placeholder bytes, so the differential renderer cannot mistake a
+	 * new frame for the already-painted generation.
+	 */
+	replaceId(imageId: number, imageKey?: string): number {
+		const key = this.#idToKey.get(imageId) ?? imageKey;
+		this.#forgetKeyForId(imageId);
+
+		const nextId = this.#allocateId();
+		this.#allocatedIds.add(nextId);
+		if (key) {
+			this.#keyToId.set(key, nextId);
+			this.#idToKey.set(nextId, key);
+		}
+
+		this.#retireId(imageId);
+
+		for (let i = 0; i < this.#passIds.length; i++) {
+			if (this.#passIds[i] === imageId) this.#passIds[i] = nextId;
+		}
+		if (this.#suppressedIds.delete(imageId)) this.#suppressedIds.add(nextId);
+
+		return nextId;
 	}
 
 	/**
@@ -148,10 +198,29 @@ export class ImageBudget {
 	 * then replays the last committed per-id decision instead of one derived from
 	 * call order, and the pass must NOT be closed with {@link endPass}.
 	 */
-	beginPass(stable = false): void {
+	beginPass(stable = false, buffer: ImageBuffer = "main"): void {
 		this.#passIds.length = 0;
 		this.#stablePass = stable;
+		this.#activeBuffer = buffer;
 		this.#applyingReset = !stable && this.#cap > 0 && this.#planned > this.#onTerminal;
+	}
+
+	/**
+	 * Entering DECSET 1049 starts with an empty alternate-buffer image store.
+	 * Forget only alternate state; main-buffer knowledge must survive the swap.
+	 */
+	resetAlternateBuffer(): void {
+		const retired = this.#purgeIds.alternate;
+		this.#transmitted.alternate.clear();
+		this.#pendingTransmits.alternate = [];
+		this.#purgeIds.alternate = [];
+		this.#bufferEpoch.alternate += 1;
+		this.#releaseRetiredIds(retired);
+	}
+
+	/** Cache token for image components rendered into the active terminal buffer. */
+	get storeVersion(): string {
+		return `${this.#activeBuffer}:${this.#bufferEpoch[this.#activeBuffer]}`;
 	}
 
 	/**
@@ -188,9 +257,8 @@ export class ImageBudget {
 		if (this.#applyingReset) {
 			for (let i = this.#onTerminal; i < this.#planned && i < total; i++) {
 				const id = this.#passIds[i];
-				this.#purgeIds.push(id);
 				// d=I frees the data too, so the image must re-transmit if it returns.
-				this.#transmitted.delete(id);
+				this.#retireId(id, true);
 				this.#forgetKeyForId(id);
 			}
 			this.#onTerminal = this.#planned;
@@ -207,28 +275,41 @@ export class ImageBudget {
 	}
 
 	/** Image ids to delete from the terminal this frame; clears the pending set. */
-	takePurgeIds(): readonly number[] {
-		if (this.#purgeIds.length === 0) return EMPTY_IDS;
-		const ids = this.#purgeIds;
-		this.#purgeIds = [];
+	takePurgeIds(buffer: ImageBuffer = "main"): readonly number[] {
+		if (this.#purgeIds[buffer].length === 0) return EMPTY_IDS;
+		const ids = this.#purgeIds[buffer];
+		this.#purgeIds[buffer] = [];
+		this.#releaseRetiredIds(ids);
 		return ids;
 	}
 
 	/** All image ids believed to be loaded in the terminal store; clears tracking. */
 	takeAllTransmittedIds(): readonly number[] {
-		if (this.#transmitted.size === 0) return EMPTY_IDS;
-		const ids = [...this.#transmitted];
-		this.#transmitted.clear();
-		this.#purgeIds = [];
-		this.#pendingTransmits = [];
+		const ids = [
+			...new Set([
+				...this.#transmitted.main,
+				...this.#transmitted.alternate,
+				...this.#purgeIds.main,
+				...this.#purgeIds.alternate,
+			]),
+		];
+		this.#transmitted.main.clear();
+		this.#transmitted.alternate.clear();
+		this.#purgeIds.main = [];
+		this.#purgeIds.alternate = [];
+		this.#pendingTransmits.main = [];
+		this.#pendingTransmits.alternate = [];
+		this.#bufferEpoch.main += 1;
+		this.#bufferEpoch.alternate += 1;
+		this.#allocatedIds.clear();
 		this.#keyToId.clear();
 		this.#idToKey.clear();
-		return ids;
+		return ids.length > 0 ? ids : EMPTY_IDS;
 	}
 
 	/** Whether `imageId`'s data still needs to be transmitted to the terminal. */
 	shouldTransmit(imageId: number): boolean {
-		return !this.#transmitted.has(imageId);
+		return !this.#transmitted[this.#activeBuffer].has(imageId);
 	}
 
 	/**
@@ -236,14 +317,15 @@ export class ImageBudget {
 	 * repeated call (e.g. a width-change re-render) never re-sends the data.
 	 */
 	enqueueTransmit(imageId: number, sequence: string): void {
-		if (this.#transmitted.has(imageId)) return;
-		this.#transmitted.add(imageId);
-		this.#pendingTransmits.push(sequence);
+		const transmitted = this.#transmitted[this.#activeBuffer];
+		if (transmitted.has(imageId)) return;
+		transmitted.add(imageId);
+		this.#pendingTransmits[this.#activeBuffer].push({ imageId, sequence });
 	}
 
 	/** Whether a frame has image data queued but not yet written to the terminal. */
-	hasPendingTransmits(): boolean {
-		return this.#pendingTransmits.length > 0;
+	hasPendingTransmits(buffer: ImageBuffer = "main"): boolean {
+		return this.#pendingTransmits[buffer].length > 0;
 	}
 
 	/**
@@ -255,17 +337,19 @@ export class ImageBudget {
 	get quiescent(): boolean {
 		return (
 			this.#lastTotal === 0 &&
-			this.#pendingTransmits.length === 0 &&
-			this.#purgeIds.length === 0 &&
+			this.#pendingTransmits.main.length === 0 &&
+			this.#pendingTransmits.alternate.length === 0 &&
+			this.#purgeIds.main.length === 0 &&
+			this.#purgeIds.alternate.length === 0 &&
 			this.#planned === this.#onTerminal
 		);
 	}
 
 	/** Transmit sequences to write before this frame's placements; clears the queue. */
-	takeTransmits(): readonly string[] {
-		if (this.#pendingTransmits.length === 0) return EMPTY_TRANSMITS;
-		const sequences = this.#pendingTransmits;
-		this.#pendingTransmits = [];
+	takeTransmits(buffer: ImageBuffer = "main"): readonly string[] {
+		if (this.#pendingTransmits[buffer].length === 0) return EMPTY_TRANSMITS;
+		const sequences = this.#pendingTransmits[buffer].map(pending => pending.sequence);
+		this.#pendingTransmits[buffer] = [];
 		return sequences;
 	}
 
@@ -278,9 +362,12 @@ export class ImageBudget {
 	 * re-emit together; keeps no base64 in budget state (the transmit-once design).
 	 */
 	forgetTransmitted(): void {
-		if (this.#transmitted.size === 0 && this.#pendingTransmits.length === 0) return;
-		this.#transmitted.clear();
-		this.#pendingTransmits = [];
+		this.#transmitted.main.clear();
+		this.#transmitted.alternate.clear();
+		this.#pendingTransmits.main = [];
+		this.#pendingTransmits.alternate = [];
+		this.#bufferEpoch.main += 1;
+		this.#bufferEpoch.alternate += 1;
 	}
 
 	#forgetKeyForId(id: number): void {
@@ -288,6 +375,62 @@ export class ImageBudget {
 		if (key === undefined) return;
 		this.#idToKey.delete(id);
 		if (this.#keyToId.get(key) === id) this.#keyToId.delete(key);
+	}
+
+	#allocateId(): number {
+		for (let attempt = 0; attempt < MAX_KITTY_IMAGE_ID; attempt++) {
+			const id = this.#nextId;
+			this.#nextId = (this.#nextId + 1) & MAX_KITTY_IMAGE_ID || 1;
+			if (!this.#imageIdInUse(id)) return id;
+		}
+		throw new Error("Kitty image id space is exhausted");
+	}
+
+	#imageIdInUse(id: number): boolean {
+		return (
+			this.#allocatedIds.has(id) ||
+			this.#idToKey.has(id) ||
+			this.#transmitted.main.has(id) ||
+			this.#transmitted.alternate.has(id) ||
+			this.#purgeIds.main.includes(id) ||
+			this.#purgeIds.alternate.includes(id) ||
+			this.#pendingTransmits.main.some(pending => pending.imageId === id) ||
+			this.#pendingTransmits.alternate.some(pending => pending.imageId === id) ||
+			this.#passIds.includes(id) ||
+			this.#suppressedIds.has(id)
+		);
+	}
+
+	#retireId(id: number, forceActiveBuffer = false): void {
+		for (const buffer of ["main", "alternate"] as const) {
+			const wasTransmitted = this.#transmitted[buffer].delete(id);
+			const hadPendingTransmit = this.#pendingTransmits[buffer].some(pending => pending.imageId === id);
+			this.#pendingTransmits[buffer] = this.#pendingTransmits[buffer].filter(pending => pending.imageId !== id);
+			if (
+				(wasTransmitted || hadPendingTransmit || (forceActiveBuffer && buffer === this.#activeBuffer)) &&
+				!this.#purgeIds[buffer].includes(id)
+			) {
+				this.#purgeIds[buffer].push(id);
+			}
+		}
+	}
+
+	#releaseRetiredIds(ids: readonly number[]): void {
+		for (const id of ids) {
+			if (
+				!this.#idToKey.has(id) &&
+				!this.#transmitted.main.has(id) &&
+				!this.#transmitted.alternate.has(id) &&
+				!this.#purgeIds.main.includes(id) &&
+				!this.#purgeIds.alternate.includes(id) &&
+				!this.#pendingTransmits.main.some(pending => pending.imageId === id) &&
+				!this.#pendingTransmits.alternate.some(pending => pending.imageId === id) &&
+				!this.#passIds.includes(id) &&
+				!this.#suppressedIds.has(id)
+			) {
+				this.#allocatedIds.delete(id);
+			}
+		}
 	}
 
 	#reconcile(total: number): void {
@@ -314,6 +457,12 @@ function normalizeCap(cap: number): number {
 	return Math.max(0, Math.trunc(cap));
 }
 
+function normalizeImageId(imageId: number): number {
+	if (!Number.isFinite(imageId)) return 1;
+	const normalized = Math.trunc(imageId) & MAX_KITTY_IMAGE_ID;
+	return normalized || 1;
+}
+
 export class Image implements Component {
 	#base64Data: string;
 	#mimeType: string;
@@ -330,6 +479,7 @@ export class Image implements Component {
 	#cachedCellWidthPx = 0;
 	#cachedCellHeightPx = 0;
 	#cachedKittyUnicodePlaceholders = false;
+	#cachedStoreVersion = "";
 	// Tallest graphic placement this image has rendered. The text fallback
 	// pads itself to this height so a budget demotion never shrinks the block
 	// (its rows may already be committed to native scrollback).
@@ -351,6 +501,29 @@ export class Image implements Component {
 		this.#imageId = options.budget ? options.budget.acquireId(options.imageKey) : undefined;
 	}
 
+	/**
+	 * Replace the pixels used by this mounted image component.
+	 *
+	 * Budgeted images rotate to a fresh Kitty graphics id so the old terminal
+	 * store entry can be purged and Unicode-placeholder rows necessarily change.
+	 * The caller remains responsible for requesting a TUI render after mutation.
+	 */
+	setData(base64Data: string, mimeType: string, dimensions?: ImageDimensions): void {
+		const dataChanged = base64Data !== this.#base64Data || mimeType !== this.#mimeType;
+		const nextDimensions = dimensions || getImageDimensions(base64Data, mimeType) || { widthPx: 800, heightPx: 600 };
+		const dimensionsChanged =
+			nextDimensions.widthPx !== this.#dimensions.widthPx || nextDimensions.heightPx !== this.#dimensions.heightPx;
+		if (!dataChanged && !dimensionsChanged) return;
+
+		this.#base64Data = base64Data;
+		this.#mimeType = mimeType;
+		this.#dimensions = nextDimensions;
+		if (dataChanged && this.#budget !== undefined && this.#imageId !== undefined) {
+			this.#imageId = this.#budget.replaceId(this.#imageId, this.#options.imageKey);
+		}
+		this.invalidate();
+	}
+
 	invalidate(): void {
 		this.#cachedLines = undefined;
 		this.#cachedWidth = undefined;
@@ -361,6 +534,7 @@ export class Image implements Component {
 		const hasProtocol = imageProtocol != null;
 		const cellDimensions = getCellDimensions();
 		const kittyUnicodePlaceholders = getKittyGraphics().unicodePlaceholders;
+		const storeVersion = this.#budget?.storeVersion ?? "";
 		// observe() must run on every pass — even a cache hit — so the image keeps
 		// its display-order slot in the budget. Only graphics-capable frames count
 		// toward (and are demoted by) the budget; without a protocol every image is
@@ -374,7 +548,8 @@ export class Image implements Component {
 			this.#cachedImageProtocol === imageProtocol &&
 			this.#cachedCellWidthPx === cellDimensions.widthPx &&
 			this.#cachedCellHeightPx === cellDimensions.heightPx &&
-			this.#cachedKittyUnicodePlaceholders === kittyUnicodePlaceholders
+			this.#cachedKittyUnicodePlaceholders === kittyUnicodePlaceholders &&
+			this.#cachedStoreVersion === storeVersion
 		) {
 			return this.#cachedLines;
 		}
@@ -433,6 +608,7 @@ export class Image implements Component {
 		this.#cachedCellWidthPx = cellDimensions.widthPx;
 		this.#cachedCellHeightPx = cellDimensions.heightPx;
 		this.#cachedKittyUnicodePlaceholders = kittyUnicodePlaceholders;
+		this.#cachedStoreVersion = storeVersion;
 
 		return lines;
 	}

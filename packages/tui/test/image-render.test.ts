@@ -17,6 +17,7 @@ type MutableTerminalInfo = {
 
 const terminal = TERMINAL as unknown as MutableTerminalInfo;
 const BASE64_DUMMY = "AA==";
+const BASE64_UPDATED_DUMMY = "AQ==";
 const SQUARE_DIMENSIONS = { widthPx: 100, heightPx: 100 };
 const BASE64_ONE_PIXEL_PNG =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
@@ -113,6 +114,27 @@ describe("terminal image rendering", () => {
 		const second = image.render(20).join("");
 
 		expect(parseKittyParam(second, "c")).toBe(5);
+	});
+
+	it("uses updated pixels for an unbudgeted image while preserving its height", () => {
+		terminal.imageProtocol = ImageProtocol.Iterm2;
+		const image = new Image(
+			BASE64_DUMMY,
+			"image/png",
+			{ fallbackColor: text => text },
+			{ maxWidthCells: 10, maxHeightCells: 2 },
+			SQUARE_DIMENSIONS,
+		);
+
+		const first = image.render(20);
+		expect(first.join("")).toContain(BASE64_DUMMY);
+
+		image.setData(BASE64_UPDATED_DUMMY, "image/png", SQUARE_DIMENSIONS);
+		const updated = image.render(20);
+
+		expect(updated).toHaveLength(first.length);
+		expect(updated.join("")).toContain(BASE64_UPDATED_DUMMY);
+		expect(updated.join("")).not.toContain(BASE64_DUMMY);
 	});
 
 	it("re-renders a cached Kitty image when Unicode placeholder support changes", () => {
