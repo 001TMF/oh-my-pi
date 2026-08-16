@@ -315,6 +315,19 @@ const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const DEFAULT_CYCLE_ORDER: string[] = ["smol", "default", "slow"];
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["hub"];
 const EMPTY_MODEL_TAGS_RECORD: ModelTagsSettings = {};
+/** oh-my-bio persona → default bundle mapping (seed; read from config, never hardcoded at call sites). */
+export interface BioPersonaDef {
+	bundleId: string;
+	profileName?: string;
+}
+const DEFAULT_BIO_PERSONAS: Record<string, BioPersonaDef> = {
+	rnaseq: { bundleId: "bio-rnaseq-starter" },
+	singlecell: { bundleId: "bio-singlecell-starter" },
+	genetics: { bundleId: "bio-genetics-starter" },
+	proteomics: { bundleId: "bio-proteomics-starter" },
+	binder: { bundleId: "bio-binder-starter" },
+	general: { bundleId: "bio-analysis-starter" },
+};
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
 export const DEFAULT_BASH_INTERCEPTOR_RULES: BashInterceptorRule[] = [
 	{
@@ -562,6 +575,11 @@ export const SETTINGS_SCHEMA = {
 	},
 
 	modelRoles: { type: "record", default: EMPTY_STRING_RECORD },
+
+	// oh-my-bio: biologist onboarding state. Additive only — no migration.
+	"bio.persona": { type: "string", default: "" },
+	"bio.marketplaceSource": { type: "string", default: "001TMF/omb-marketplace" },
+	"bio.personas": { type: "record", default: DEFAULT_BIO_PERSONAS },
 
 	modelTags: { type: "record", default: EMPTY_MODEL_TAGS_RECORD },
 

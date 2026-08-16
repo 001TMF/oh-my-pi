@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, mock, vi } from "bun:test";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { type Model, THINKING_EFFORTS } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { runOnboardingSetup } from "@oh-my-pi/pi-coding-agent/commands/setup";
+import { parseModelString } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ALL_SCENES,
@@ -12,6 +16,8 @@ import {
 	type SetupSceneHost,
 	selectSetupScenes,
 } from "@oh-my-pi/pi-coding-agent/modes/setup-wizard";
+import { DEFAULT_TIER, TIERS } from "@oh-my-pi/pi-coding-agent/modes/setup-wizard/scenes/tier";
+import { friendlyEffortLabel } from "@oh-my-pi/pi-coding-agent/thinking";
 import { providersSetupScene } from "@oh-my-pi/pi-coding-agent/modes/setup-wizard/scenes/providers";
 import { themeSetupScene } from "@oh-my-pi/pi-coding-agent/modes/setup-wizard/scenes/theme";
 import { WebSearchTab } from "@oh-my-pi/pi-coding-agent/modes/setup-wizard/scenes/web-search";
@@ -113,23 +119,70 @@ describe("setup wizard scene selection", () => {
 	});
 });
 
-describe("setup wizard model selection", () => {
-	const CUSTOM_MODEL: Model = buildModel({
-		id: "minimax-m3",
-		name: "MiniMax M3",
+describe("setup wizard v2 onboarding shape", () => {
+	it("bumps the setup version to 2", () => {
+		expect(CURRENT_SETUP_VERSION).toBe(2);
+	});
+
+	it("orders scenes providers → persona → tier → glyph → theme", () => {
+		expect(ALL_SCENES.map(scene => scene.id)).toEqual(["providers", "persona", "tier", "glyph-mode", "theme"]);
+	});
+
+	it("shows a returning v1 user exactly the persona and tier scenes", async () => {
+		const selected = await selectSetupScenes(1, ALL_SCENES, fakeContextWithConfiguredModel(), {
+			force: false,
+			isTTY: true,
+		});
+		expect(selected.map(scene => scene.id)).toEqual(["persona", "tier"]);
+	});
+});
+
+describe("friendly tier map", () => {
+	// The one required self-check: every plain tier must resolve to a real
+	// kimi-code model in the bundled registry and carry a valid effort enum.
+	it("maps every tier to a real kimi-code model and a valid effort", () => {
+		for (const tier of TIERS) {
+			const parsed = parseModelString(tier.selector);
+			expect(parsed).toBeDefined();
+			expect(parsed?.provider).toBe("kimi-code");
+			const model = getBundledModel(parsed!.provider as Parameters<typeof getBundledModel>[0], parsed!.id);
+			expect(model.id).toBe(parsed!.id);
+			if (tier.effort) {
+				expect(THINKING_EFFORTS).toContain(tier.effort);
+				expect(getSupportedEfforts(model)).toContain(tier.effort);
+				expect(parsed?.thinkingLevel).toBe(tier.effort);
+			} else {
+				expect(parsed?.thinkingLevel).toBeUndefined();
+			}
+		}
+	});
+
+	it("defaults to Deep = k3:high", () => {
+		expect(TIERS.find(tier => tier.id === DEFAULT_TIER)?.selector).toBe("kimi-code/k3:high");
+	});
+
+	it("labels efforts in plain language", () => {
+		expect(friendlyEffortLabel(ThinkingLevel.High)).toBe("Deep");
+		expect(friendlyEffortLabel(ThinkingLevel.Medium)).toBe("Balanced");
+	});
+});
+
+describe("setup wizard tier selection", () => {
+	const K3: Model = buildModel({
+		id: "k3",
+		name: "K3",
 		api: "openai-completions",
-		provider: "spark",
-		baseUrl: "http://127.0.0.1:8000/v1",
+		provider: "kimi-code",
+		baseUrl: "https://api.kimi.com/coding/v1",
 		reasoning: true,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 100_000,
+		contextWindow: 1_000_000,
 		maxTokens: 32_000,
 	});
 
-	async function pickModelDuringSetup(settings: Settings): Promise<string> {
+	async function pickDeepTier(settings: Settings): Promise<string> {
 		await initTheme(false, "unicode", false, "titanium", "dark");
-		let available: Model[] = [];
 		const finished = Promise.withResolvers<string>();
 		const setModel = mock(
 			async (
@@ -148,13 +201,7 @@ describe("setup wizard model selection", () => {
 				settings,
 				session: {
 					model: undefined,
-					modelRegistry: {
-						getAvailable: () => available,
-						getAll: () => available,
-						refresh: async (strategy: string) => {
-							if (strategy === "online-if-uncached") available = [CUSTOM_MODEL];
-						},
-					},
+					modelRegistry: { getAvailable: () => [K3], getAll: () => [K3] },
 					setModel,
 				},
 				ui: { terminal: { rows: 30 } },
@@ -164,34 +211,31 @@ describe("setup wizard model selection", () => {
 			setFocus: () => {},
 			restoreFocus: () => {},
 		} as unknown as SetupSceneHost;
-		const scene = ALL_SCENES.find(candidate => candidate.id === "model");
+		const scene = ALL_SCENES.find(candidate => candidate.id === "tier");
 		expect(scene).toBeDefined();
 
 		const controller = scene!.mount(host);
-		expect(controller.render?.(120).join("\n")).not.toContain("minimax-m3");
-		await controller.onMount?.();
-		expect(controller.render?.(120).join("\n")).toContain("minimax-m3");
-		controller.handleInput?.("\r");
+		controller.handleInput?.("\r"); // Deep is preselected → commit
 		return finished.promise;
 	}
 
-	it("discovers and saves an uncached custom model as the global default", async () => {
+	it("saves the Deep tier as k3:high with a matching thinking fallback", async () => {
 		const settings = Settings.isolated();
 
-		const result = await pickModelDuringSetup(settings);
+		const result = await pickDeepTier(settings);
 
 		expect(result).toBe("done");
-		expect(settings.getGlobalModelRole("default")).toBe("spark/minimax-m3");
-		expect(settings.getProjectModelRole("default")).toBeUndefined();
+		expect(settings.getGlobalModelRole("default")).toBe("kimi-code/k3:high");
+		expect(settings.get("defaultThinkingLevel")).toBe(ThinkingLevel.High);
 	});
 
-	it("saves to the project layer under project role storage", async () => {
+	it("writes to the project layer under project role storage", async () => {
 		const settings = Settings.isolated({ modelRoleStorage: "project" });
 
-		const result = await pickModelDuringSetup(settings);
+		const result = await pickDeepTier(settings);
 
 		expect(result).toBe("done");
-		expect(settings.getProjectModelRole("default")).toBe("spark/minimax-m3");
+		expect(settings.getProjectModelRole("default")).toBe("kimi-code/k3:high");
 		expect(settings.getGlobalModelRole("default")).toBeUndefined();
 	});
 });

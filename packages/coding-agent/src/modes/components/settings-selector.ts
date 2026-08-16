@@ -42,7 +42,7 @@ import type {
 } from "../../config/settings-schema";
 import { SETTING_TABS, TAB_METADATA } from "../../config/settings-schema";
 import { getCurrentThemeName, getSelectListTheme, getSettingsListTheme, theme } from "../../modes/theme/theme";
-import { AUTO_THINKING, type ConfiguredThinkingLevel } from "../../thinking";
+import { AUTO_THINKING, type ConfiguredThinkingLevel, friendlyEffortLabel } from "../../thinking";
 import { getTabBarTheme } from "../shared";
 import { bottomBorder, divider, row, topBorder } from "./overlay-box";
 import { handleInputOrEscape, PluginSettingsComponent } from "./plugin-settings";
@@ -1018,6 +1018,11 @@ export class SettingsSelectorComponent implements Component {
 		if (path === "compaction.thresholdTokens" && (rawValue === "-1" || rawValue === "")) {
 			return "default";
 		}
+		if (path === "defaultThinkingLevel" && rawValue && rawValue !== AUTO_THINKING) {
+			// Match the submenu options: show "Deep · high" not a bare "high".
+			const friendly = friendlyEffortLabel(rawValue as ThinkingLevel);
+			if (friendly) return `${friendly} · ${rawValue}`;
+		}
 		return rawValue;
 	}
 
@@ -1036,8 +1041,12 @@ export class SettingsSelectorComponent implements Component {
 			// Prepend `auto`; the rest are the model's runtime-supported efforts.
 			const levels: ConfiguredThinkingLevel[] = [AUTO_THINKING, ...this.context.availableThinkingLevels];
 			options = levels.map(level => {
-				const baseOpt = options.find(o => o.value === level);
-				return baseOpt || { value: level, label: level };
+				const baseOpt = options.find(o => o.value === level) ?? { value: level, label: level };
+				// Prefix the plain-language word so non-technical users see "Deep"
+				// next to "high"; `auto` and empty-friendly levels keep their label.
+				if (level === AUTO_THINKING) return baseOpt;
+				const friendly = friendlyEffortLabel(level);
+				return friendly ? { ...baseOpt, label: `${friendly} · ${baseOpt.label}` } : baseOpt;
 			});
 		} else if (def.path === "theme.dark" || def.path === "theme.light") {
 			options = this.context.availableThemes.map(t => ({ value: t, label: t }));

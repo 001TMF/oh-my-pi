@@ -567,10 +567,14 @@ export class ModelBrowser implements Component {
 		const query = this.#searchInput.getValue();
 		let items: ModelBrowserItem[];
 		if (query.trim()) {
-			// Match against the displayed "provider/id" string so the user can
-			// type what they see: bare names, provider prefixes, or scoped
-			// queries all flow through the same fuzzy matcher.
-			const ranked = fuzzyRank(this.#baseItems, query, ({ provider, id }) => `${provider}/${id}`);
+			// Match against "provider/id" AND the human model name so the user can
+			// type either what they see (the name label) or the raw id: bare names,
+			// provider prefixes, or scoped queries all flow through the same matcher.
+			const ranked = fuzzyRank(
+				this.#baseItems,
+				query,
+				({ provider, id, model }) => `${provider}/${id} ${model.name ?? ""}`,
+			);
 			const matches = ranked.map(result => result.item);
 			if (this.#preserveQueryOrder) {
 				items = matches;
@@ -721,11 +725,14 @@ export class ModelBrowser implements Component {
 		const disabled = this.#isDisabled(item);
 		const prefix = selected && this.#focused ? `${theme.fg("accent", theme.nav.cursor)} ` : "  ";
 		const providerPrefix = this.#showProvider ? theme.fg("dim", `${item.provider}/`) : "";
+		// Show the human model name (e.g. "K3") over the raw id; search still
+		// matches the id so power-user typeahead keeps working (see #applyQuery).
+		const label = item.model.name ?? item.id;
 		const name = item.labelColor
-			? theme.fg(item.labelColor, item.id)
+			? theme.fg(item.labelColor, label)
 			: selected
-				? theme.fg("accent", item.id)
-				: item.id;
+				? theme.fg("accent", label)
+				: label;
 		const currentMark =
 			item.selector === this.#currentSelector ? ` ${theme.fg("success", theme.status.enabled)}` : "";
 		const overLimit = disabled
@@ -770,6 +777,9 @@ export class ModelBrowser implements Component {
 			facts.push(`~${formatTps(perf.tps)}`);
 			if (perf.ttftMs !== null) facts.push(`${formatTtft(perf.ttftMs)} ttft`);
 		}
+		// Raw selector appended last so power users still see provider/id; being
+		// last means it (not the spec facts above) is what a narrow width clips.
+		facts.push(`${model.provider}/${model.id}`);
 		const line1 = truncateToWidth(theme.fg("muted", `  ${facts.join(" · ")}`), width);
 
 		if (this.#isDisabled(selected)) {

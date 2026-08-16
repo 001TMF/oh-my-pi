@@ -43,6 +43,26 @@ const THINKING_LEVEL_METADATA: Record<ThinkingLevel, ThinkingLevelMetadata> = {
 	},
 };
 
+/**
+ * Plain-language labels for each thinking level, shown to non-technical users
+ * everywhere an effort surfaces (footer, thinking selector, /config). Empty
+ * string means "no label" (e.g. `off`), signalling callers to drop the clause.
+ * Power-user surfaces (raw `:effort` suffixes, CLI) keep the technical names.
+ */
+export const FRIENDLY_EFFORT: Partial<Record<ThinkingLevel, string>> = {
+	[ThinkingLevel.Off]: "",
+	[ThinkingLevel.Inherit]: "",
+	[ThinkingLevel.Minimal]: "Quick",
+	[ThinkingLevel.Low]: "Quick",
+	[ThinkingLevel.Medium]: "Balanced",
+	[ThinkingLevel.High]: "Deep",
+	[ThinkingLevel.XHigh]: "Deeper",
+	[ThinkingLevel.Max]: "Deepest",
+};
+
+/** Friendly word for a thinking level, falling back to the raw selector name. */
+export const friendlyEffortLabel = (level: ThinkingLevel): string => FRIENDLY_EFFORT[level] ?? String(level);
+
 const EFFORT_BY_SELECTOR: Readonly<Record<string, Effort>> = {
 	[Effort.Minimal]: Effort.Minimal,
 	[Effort.Low]: Effort.Low,

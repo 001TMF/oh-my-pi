@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { friendlyEffortLabel } from "../../thinking";
 import { type Component, padding, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
 import { formatNumber, getProjectDir } from "@oh-my-pi/pi-utils";
 import { settings } from "../../config/settings";
@@ -200,7 +201,7 @@ export class FooterComponent implements Component {
 		let statsLeft = statsParts.join(" ");
 
 		// Add model name on the right side, plus thinking level if model supports it
-		const modelName = state.model?.id || "no-model";
+		const modelName = state.model?.name ?? state.model?.id ?? "no-model";
 
 		// Add thinking level hint when the current model advertises supported efforts
 		let rightSide = modelName;
@@ -209,11 +210,15 @@ export class FooterComponent implements Component {
 				// Pending (no turn classified yet / classifying) shows a symbol-theme
 				// question-box marker; once resolved it shows `<level>`.
 				const resolved = this.session.autoResolvedThinkingLevel();
-				rightSide = `${modelName} • ${resolved ? resolved : `${theme.thinking.autoPending} auto`}`;
+				const resolvedLabel = resolved
+					? friendlyEffortLabel(resolved as ThinkingLevel) || resolved
+					: `${theme.thinking.autoPending} auto`;
+				rightSide = `${modelName} • ${resolvedLabel}`;
 			} else {
 				const thinkingLevel = state.thinkingLevel ?? ThinkingLevel.Off;
 				if (thinkingLevel !== ThinkingLevel.Off) {
-					rightSide = `${modelName} • ${thinkingLevel}`;
+					const friendly = friendlyEffortLabel(thinkingLevel);
+					rightSide = friendly ? `${modelName} • ${friendly}` : modelName;
 				}
 			}
 		}
