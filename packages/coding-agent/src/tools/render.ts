@@ -4,14 +4,15 @@
  * Validates the `<png>.render.json` sidecar adjacent to a renderer output, then
  * re-renders through the trusted kind→binary at a requested resolution and
  * returns the PNG inline (via the existing static image path) plus a text
- * digest. Interactive panel mounting is deferred — see `../render/client`
- * `PanelClient` and the TODO in `render-panel` (not yet landed).
+ * digest. With `interactive:true` and a UI present, it instead mounts the live
+ * {@link RenderPanel} as a focused overlay (server-driven frames + key routing).
  */
 
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { type } from "arktype";
+import { RenderPanel } from "../modes/components/render-panel";
 import { snapshot } from "../render/client";
 import { validateSidecar } from "../render/sidecar";
 import type { ToolSession } from ".";
@@ -25,6 +26,7 @@ const renderSchema = type({
 	),
 	"widthPx?": type("number").describe("snapshot width in pixels (default 1024)"),
 	"heightPx?": type("number").describe("snapshot height in pixels (default 768)"),
+	"interactive?": type("boolean").describe("open a live interactive panel instead of a one-shot snapshot"),
 });
 
 interface RenderToolDetails {
@@ -56,6 +58,30 @@ export class RenderTool implements AgentTool<typeof renderSchema, RenderToolDeta
 				`No valid render sidecar for ${abs} (expected ${abs}.render.json with schema "render-live-v1").`,
 			);
 		}
+		if (params.interactive && _context?.hasUI && _context.ui) {
+			const ui = _context.ui;
+			let close: (() => void) | undefined;
+			const onAbort = () => close?.();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			try {
+				await ui.custom<void>(
+					(tui, theme, _keybindings, done) => {
+						close = done;
+						return new RenderPanel(tui, theme, sidecar, done);
+					},
+					{ overlay: true },
+				);
+			} finally {
+				signal?.removeEventListener("abort", onAbort);
+			}
+			return toolResult<RenderToolDetails>({})
+				.content([
+					{ type: "text", text: `render(${sidecar.kind}) ${sidecar.source} · interactive session ended` },
+				])
+				.sourcePath(abs)
+				.done();
+		}
+
 		const size = {
 			widthPx: Math.max(64, Math.min(4096, Math.trunc(params.widthPx ?? 1024))),
 			heightPx: Math.max(64, Math.min(4096, Math.trunc(params.heightPx ?? 768))),
