@@ -95,6 +95,16 @@ function refreshStatusLine(ctx: InteractiveModeContext): void {
 	ctx.ui.requestRender();
 }
 
+/**
+ * Human-facing model label: "Name (provider/id)". Falls back to the raw
+ * selector when the model has no name, so power-user arg parsing (keyed on id)
+ * still reads cleanly and nameless partial models never print "undefined".
+ */
+function formatModelLabel(model: { name?: string; provider: string; id: string }): string {
+	const selector = `${model.provider}/${model.id}`;
+	return model.name ? `${model.name} (${selector})` : selector;
+}
+
 /** `/fast status` label for the active model: "on" when its family is priority, else "off". */
 function formatFastModeStatus(session: AgentSession): string {
 	return session.isFastModeEnabled() ? "on" : "off";
@@ -400,6 +410,14 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "onboarding",
+		description: "Re-run the full first-run setup (providers, persona, model, glyphs, theme)",
+		handleTui: async (_command, runtime) => {
+			await runtime.ctx.showOnboarding();
+			runtime.ctx.editor.setText("");
+		},
+	},
+	{
 		name: "plan",
 		description: "Toggle plan mode (agent plans before executing)",
 		inlineHint: "[prompt]",
@@ -518,7 +536,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		acpDescription: "Show current model selection",
 		getTuiAutocompleteDescription: runtime => {
 			const model = runtime.ctx.session.model;
-			return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
+			return model ? `Model: ${formatModelLabel(model)}` : "Model: none selected";
 		},
 		handle: async (command, runtime) => {
 			if (command.args) {
@@ -535,7 +553,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				}
 				try {
 					await runtime.session.setModel(match);
-					await runtime.output(`Model set to ${match.provider}/${match.id}.`);
+					await runtime.output(`Model set to ${formatModelLabel(match)}.`);
 					await runtime.notifyTitleChanged?.();
 					await runtime.notifyConfigChanged?.();
 					return commandConsumed();
@@ -546,7 +564,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 
 			const model = runtime.session.model;
 			await runtime.output(
-				model ? `Current model: ${model.provider}/${model.id}` : "No model is currently selected.",
+				model ? `Current model: ${formatModelLabel(model)}` : "No model is currently selected.",
 			);
 			return commandConsumed();
 		},
@@ -560,7 +578,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		description: "Switch model for this session (same as alt+p)",
 		getTuiAutocompleteDescription: runtime => {
 			const model = runtime.ctx.session.model;
-			return model ? `Model: ${model.provider}/${model.id}` : "Model: none selected";
+			return model ? `Model: ${formatModelLabel(model)}` : "Model: none selected";
 		},
 		handleTui: (_command, runtime) => {
 			runtime.ctx.showModelSelector({ temporaryOnly: true });

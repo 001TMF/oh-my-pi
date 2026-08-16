@@ -14,3 +14,10 @@ export async function runProviderSetupWizard(ctx: InteractiveModeContext): Promi
 		playWelcomeIntro: false,
 	});
 }
+
+export async function runOnboardingWizard(ctx: InteractiveModeContext): Promise<void> {
+	// `/onboarding` re-runs EVERY scene regardless of stored setup version:
+	// passing ALL_SCENES directly bypasses `selectSetupScenes`' minVersion gating.
+	const { ALL_SCENES, runSetupWizard } = await import("./index");
+	await runSetupWizard(ctx, ALL_SCENES, { markComplete: true, playWelcomeIntro: false });
+}

@@ -191,7 +191,7 @@ import {
 	SessionObserverRegistry,
 } from "./session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
-import { runProviderSetupWizard } from "./setup-wizard/lazy";
+import { runOnboardingWizard, runProviderSetupWizard } from "./setup-wizard/lazy";
 import { interruptHint } from "./shared";
 import { clearMermaidCache } from "./theme/mermaid-cache";
 import { type ShimmerPalette, shimmerEnabled, shimmerSegments, shimmerText } from "./theme/shimmer";
@@ -4724,6 +4724,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showProviderSetup(): Promise<void> {
 		return runProviderSetupWizard(this);
+	}
+
+	showOnboarding(): Promise<void> {
+		return runOnboardingWizard(this);
 	}
 
 	showHookConfirm(title: string, message: string): Promise<boolean> {
